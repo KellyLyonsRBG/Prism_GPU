@@ -1,0 +1,13 @@
+build/
+cmake-build-*/
+*.o
+*.a
+*.so
+*.h264
+*.h265
+*.mp4
+*.log
+.cache/
+.vscode/
+.idea/
+
