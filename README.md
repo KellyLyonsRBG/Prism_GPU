@@ -26,8 +26,11 @@ The application must log both the `Prism_GPU` git SHA and the checked-out `TMAVi
 
 ## Current State
 
-This repository currently contains design and implementation planning docs only. Implementation should follow:
+This repository currently contains design docs, the `TMAVideoEncoder` submodule,
+and a minimal Clipper-based capture/conversion implementation under
+`src/capture`.
+
+Implementation should follow:
 
 - [Design Spec](docs/superpowers/specs/2026-06-10-prism-gpu-design.md)
 - [Implementation Plan](docs/superpowers/plans/2026-06-10-prism-gpu.md)
-
