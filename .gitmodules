@@ -2,3 +2,7 @@
 	path = dependencies/TMAVideoEncoder
 	url = git@github.com:transformative-optics-corporation/TMAVideoEncoder.git
 	branch = main
+[submodule "dependencies/Parallax"]
+	path = dependencies/Parallax
+	url = git@github.com:transformative-optics-corporation/Parallax.git
+	branch = feature/nv12-frame-view

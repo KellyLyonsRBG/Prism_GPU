@@ -11,10 +11,20 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
 find_package(Threads REQUIRED)
 
+option(PRISM_GPU_BUILD_TESTS "Build Prism_GPU tests" ON)
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dependencies/TMAVideoEncoder/CMakeLists.txt")
   add_subdirectory(dependencies/TMAVideoEncoder)
 else()
   message(FATAL_ERROR "TMAVideoEncoder submodule is missing. Run: git submodule update --init dependencies/TMAVideoEncoder")
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dependencies/Parallax/CMakeLists.txt")
+  set(PARALLAX_GSTREAMER OFF CACHE BOOL "" FORCE)
+  set(PARALLAX_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  add_subdirectory(dependencies/Parallax)
+else()
+  message(FATAL_ERROR "Parallax submodule is missing. Run: git submodule update --init dependencies/Parallax")
 endif()
 
 set(CAPTURE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/capture")
@@ -52,4 +62,27 @@ target_link_libraries(fieldcam_clipper PUBLIC
 
 if(UNIX AND NOT APPLE)
   target_link_libraries(fieldcam_clipper PUBLIC v4l2)
+endif()
+
+add_library(prism_gpu_core INTERFACE)
+
+target_include_directories(prism_gpu_core INTERFACE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_link_libraries(prism_gpu_core INTERFACE
+  parallax_core
+)
+
+if(PRISM_GPU_BUILD_TESTS)
+  enable_testing()
+
+  add_executable(test_clipper_nv12_adapter
+    tests/test_clipper_nv12_adapter.cpp
+  )
+  target_include_directories(test_clipper_nv12_adapter PRIVATE
+    ${CAPTURE_DIR}
+  )
+  target_link_libraries(test_clipper_nv12_adapter PRIVATE prism_gpu_core)
+  add_test(NAME test_clipper_nv12_adapter COMMAND test_clipper_nv12_adapter)
 endif()
