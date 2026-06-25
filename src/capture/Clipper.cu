@@ -4,6 +4,7 @@
 #include "BA10_converters.h"
 #include "TSQueue.tcc"
 #include "TMAEncoder.h"
+#include "NvBuffer.h"
 #include <vector>
 #include <iostream>
 #include <fstream>
@@ -36,13 +37,27 @@ struct Buffer {
 
 class Clipper::Clipper_Private {
 public:
-  Clipper_Private(Clipper* parent) : m_parent(parent)
+  Clipper_Private(Clipper* parent)
+    : m_parent(parent)
+    , m_directOutputFile("")
   {
     // Create a CUDA stream to use for the GetMostRecentImage() function so that we don't need to create a new stream each time.
     auto res = cudaStreamCreate(&m_getMostRecentImageStream);
     if (res != cudaSuccess) {
       m_getMostRecentImageStream = nullptr;
       std::cerr << "Clipper::Clipper_Private::Clipper_Private(): Failed to create CUDA stream for GetMostRecentImage()." << std::endl;
+    }
+
+    // Make the TMAEncoder that we'll use to compress the data for all of our streams.
+    TMAEncode::TMAEncoder::TMAEncoderConstructorParams params(m_parent->m_width, m_parent->m_height);
+    try {
+      m_encoder = std::make_shared<TMAEncode::TMAEncoder>(params);
+    }
+    catch (const std::runtime_error& e) {
+      if (m_parent->m_verbosity >= 0) {
+        std::cerr << "Clipper::Clipper_Private: Failed to create TMAEncoder: " << e.what() << std::endl;
+      }
+      m_encoder = nullptr;
     }
   }
 
@@ -60,12 +75,15 @@ public:
 
   int m_fd;     ///< File descriptor used to access the camera
 
+  /// @brief NvBuffer objects created to hold the information needed by the m_buffers below.
+  std::vector<NvBuffer*> m_nvBuffers;
+
   /// @brief Buffers looked up by the v4l2_buffer index that hold a memory-mapped frame.
   /// There is one of these for each buffer requested from the camera.
-  std::vector<Buffer> m_buffers;
+  std::vector<std::shared_ptr<TMAEncode::Buffer>> m_buffers;
 
-  /// @brief thread-safe queue for sending buffers to the copy thread.
-  acl::TSQueue<v4l2_buffer> m_copyQueue;
+  /// @brief thread-safe queue for sending buffer indices to the copy thread.
+  acl::TSQueue<uint32_t> m_copyQueue;
 
   /// @brief Thread for reading frames from the thread-safe queue and copying them to the image queue.
   void CopyThreadFunction();
@@ -81,6 +99,12 @@ public:
 
   /// CUDA stream to use within GetMostRecentImage() so that we don't need to make a new stream each time.
   cudaStream_t m_getMostRecentImageStream;
+
+  /// @brief Direct output file to use for all file writes to avoid leaking memory
+  TMAEncode::Direct_Output_File m_directOutputFile;
+
+  /// @brief TMA encoder to use for all encoding to avoid leaking memory
+  std::shared_ptr<TMAEncode::TMAEncoder> m_encoder;
 };
 
 void Clipper::Clipper_Private::CopyThreadFunction()
@@ -91,36 +115,55 @@ void Clipper::Clipper_Private::CopyThreadFunction()
 
   while (!m_copyThreadQuit) {
     // We may not have a buffer because we've been starved by other threads
-    v4l2_buffer buf;
-    if (m_copyQueue.dequeue(buf, 20)) {
+    uint32_t bufIndex;
+    if (m_copyQueue.dequeue(bufIndex, 20)) {
 
       TimedImageBuffer timedBuffer;
-      // Update the timestamp of the timed buffer to the current time.
-      timedBuffer.timestamp = std::chrono::steady_clock::now();
-      /// Read into a pre-allocated buffer to avoid dynamic memory allocation in the thread.
+      // Read into a pre-allocated buffer to avoid dynamic memory allocation in the thread.
       timedBuffer.buffer = m_allocator->get_buffer(); // Allocate a new buffer from the pool
 
-      // Copy to a mapped user-space buffer using CUDA to write into device memory
-      // NOTE: If we use memcpy here when doing CUDA Convert(), we get a seg fault here after a few frames of writing.
-      // NOTE: Doing this copy from un-pinned memory requires CUDA to internally do a memcpy to pinned memory and then
-      // a DMA transfer. This competes with the work being done by the conversion thread -- when we have 4 copy threads
-      // we sometimes drop below 240 fps but complete the clip write a bit faster than when we have 6 threads (when we
-      // keep up with 240 fps but longer write times).
-      cudaMemcpyAsync(timedBuffer.buffer.get(), m_buffers[buf.index].start, m_parent->m_frameSize, cudaMemcpyHostToDevice, stream);
-      cudaStreamSynchronize(stream); // Wait for the copy to finish before we pass the buffer on.
-
-      // Put the buffer back
-      {
-        std::lock_guard<std::mutex> lock(m_queueMutex);
-        if (ioctl(m_fd, VIDIOC_QBUF, &buf) < 0) {
-          if (m_parent->m_verbosity >= 0) {
-            std::cerr << "Clipper::Clipper_Private::CopyThreadFunction(): Could not queue buffer on "
-              << m_parent->m_cameraDevice << std::endl;
-          }
-          break;
+      // Find the information on the plane we're copying into.
+      auto planes = m_buffers[bufIndex]->mapCUDA();
+      if (planes.size() != 1) {
+        if (m_parent->m_verbosity >= 0) {
+          std::cerr << "Clipper::Clipper_Private::CopyThreadFunction(): Expected exactly 1 plane from the buffer mapping, but got " << planes.size() << std::endl;
         }
+        m_buffers[bufIndex]->unmapCUDA();
+        continue; // Skip this buffer and try the next one.
       }
 
+      // Copy from mapped CUDA buffer to mapped CUDA buffer.
+      // This competes with the work being done by the conversion thread -- when we have 4 copy threads
+      // we sometimes drop below 240 fps but complete the clip write a bit faster than when we have 6 threads (when we
+      // keep up with 240 fps but longer write times).
+      cudaMemcpyAsync(timedBuffer.buffer.get(), planes[0].ptr, m_parent->m_frameSize, cudaMemcpyDeviceToDevice, stream);
+      cudaStreamSynchronize(stream); // Wait for the copy to finish before we pass the buffer on.
+
+      // Unmap the Buffer from CUDA.
+      m_buffers[bufIndex]->unmapCUDA();
+
+      // Reconstruct the buffer structure for re-queueing
+      struct v4l2_plane planes_array[MAX_PLANES];
+      memset(planes_array, 0, sizeof(planes_array));
+
+      struct v4l2_buffer buf = {};
+      buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+      buf.memory = V4L2_MEMORY_MMAP;
+      buf.index = bufIndex;
+      buf.length = 1;
+      buf.m.planes = planes_array;
+
+      // Put the buffer back
+      std::lock_guard<std::mutex> lock(m_queueMutex);
+      if (ioctl(m_fd, VIDIOC_QBUF, &buf) < 0) {
+        if (m_parent->m_verbosity >= 0) {
+          std::cerr << "Clipper::Clipper_Private::CopyThreadFunction(): Could not requeue buffer on "
+            << m_parent->m_cameraDevice << std::endl;
+        }
+        break;
+      }
+      // Update the timestamp of the timed buffer to the current time.
+      timedBuffer.timestamp = std::chrono::steady_clock::now();
       // Add the buffer to the image queue, ensuring that we don't let it get too long.
       {
         std::lock_guard<std::mutex> lock(m_parent->m_imageQueueMutex);
@@ -548,6 +591,13 @@ Clipper::~Clipper()
     m_writeThread.join();
   }
 
+  // Delete the NvBuffer objects we created after we've gotten rid of the Buffer objects.
+  m_private->m_buffers.clear();
+  for (auto& nvBuffer : m_private->m_nvBuffers) {
+    delete nvBuffer;
+  }
+  m_private->m_nvBuffers.clear();
+
   // Stop and streaming threads and wait for them to finish.  Do this inside
   // a mutex lock to prevent their destructors from changing their thread state while we are trying to join them.
   if (m_private) {
@@ -563,7 +613,7 @@ Clipper::~Clipper()
 
 void Clipper::ReadThreadFunction()
 {
-  // This function will read from the camera and save the camera data.
+  // This function will read from the camera, compress the frames, and push them onto a queue.
   // It should run in a separate thread to avoid blocking the main application.
 
   if (m_verbosity >= 1) {
@@ -577,7 +627,7 @@ void Clipper::ReadThreadFunction()
   size_t numBuffers = static_cast<size_t>(2 * 2 * m_imageQueueMaxSize);
   m_private->m_allocator = std::make_shared<ImageBuffer_allocator>(m_width, m_height, numBuffers);
 
-  // Open the camera device and configure it as required.
+  // Open the camera device(we leave configuration of the device up to the caller).
   unsigned int BUFFER_COUNT = 32; ///< Number of buffers to request from the camera (32 is max))
 
   /// @todo Pass the name into the constructor or set it as a parameter.
@@ -589,7 +639,14 @@ void Clipper::ReadThreadFunction()
     return;
   }
 
-  // Set format
+  // Make a shared_ptr with a custom deleter to ensure that the camera device is closed when we are done,
+  // even if we exit early due to an error.
+  std::shared_ptr<int> fdPtr(&m_private->m_fd, [](int* fd) {
+    if (*fd >= 0) { close(*fd); *fd = -1; }
+    });
+
+  // Set format. NOTE: If we don't do this, we don't get the correct frame rates even when the
+  // camera have been set up via v4l2 to the correct mode.
   struct v4l2_format fmt = {};
   fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   fmt.fmt.pix.width = m_width;
@@ -608,44 +665,83 @@ void Clipper::ReadThreadFunction()
   struct v4l2_requestbuffers req = {};
   req.count = BUFFER_COUNT;
   req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-  req.memory = V4L2_MEMORY_MMAP;
+  req.memory = V4L2_MEMORY_MMAP;  // Request as MMAP first
   if (ioctl(m_private->m_fd, VIDIOC_REQBUFS, &req) < 0) {
     if (m_verbosity >= 0) {
       std::cerr << "Clipper::ReadThreadFunction(): Could not request buffers on " << m_cameraDevice << std::endl;
     }
-    close(m_private->m_fd);
     return;
   }
 
-  m_private->m_buffers.resize(req.count);
+  if (req.count < BUFFER_COUNT) {
+    if (m_verbosity >= 0) {
+      // Tell us if we got fewer than asked for, but continue anyway since we may be able to operate with fewer buffers.
+      std::cout << "Clipper::ReadThreadFunction(): Camera " << m_cameraDevice << " only provided " << req.count << " buffers, but " << BUFFER_COUNT << " were requested." << std::endl;
+    }
+  }
+
+  // Add an NvBuffer description and a Buffer object for each buffer we got from the camera.
   for (unsigned i = 0; i < req.count; ++i) {
-    struct v4l2_buffer buf = {};
-    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    buf.memory = V4L2_MEMORY_MMAP;
-    buf.index = i;
-    if (ioctl(m_private->m_fd, VIDIOC_QUERYBUF, &buf) < 0) {
+    // Query the buffer from V4L2
+    struct v4l2_buffer v4l2_buf = {};
+    v4l2_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    v4l2_buf.memory = V4L2_MEMORY_MMAP;
+    v4l2_buf.index = i;
+
+    if (ioctl(m_private->m_fd, VIDIOC_QUERYBUF, &v4l2_buf) < 0) {
       if (m_verbosity >= 0) {
         std::cerr << "Clipper::ReadThreadFunction(): Could not query buffer " << i << " on " << m_cameraDevice << std::endl;
       }
-      close(m_private->m_fd);
       return;
     }
-    m_private->m_buffers[i].length = buf.length;
-    m_private->m_buffers[i].start = mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, m_private->m_fd, buf.m.offset);
-    if (m_private->m_buffers[i].start == MAP_FAILED) {
+
+    // Map the V4L2 buffer to user space
+    void* mapped_addr = mmap(NULL, v4l2_buf.length, PROT_READ | PROT_WRITE, MAP_SHARED,
+      m_private->m_fd, v4l2_buf.m.offset);
+    if (mapped_addr == MAP_FAILED) {
       if (m_verbosity >= 0) {
-        std::cerr << "Clipper::ReadThreadFunction(): Could not map buffer " << i << " on " << m_cameraDevice << std::endl;
+        std::cerr << "Clipper::ReadThreadFunction(): Could not mmap buffer " << i << " on " << m_cameraDevice
+          << " (errno: " << errno << ", " << strerror(errno) << ")" << std::endl;
       }
-      close(m_private->m_fd);
       return;
     }
-    // Queue buffer
-    if (ioctl(m_private->m_fd, VIDIOC_QBUF, &buf) < 0) {
-      if (m_verbosity >= 0) {
-        std::cerr << "Clipper::ReadThreadFunction(): Could not queue buffer " << i << " on " << m_cameraDevice << std::endl;
+
+    // Create NvBuffer with DMABUF capability
+    NvBuffer::NvBufferPlaneFormat fmt;
+    fmt.width = m_width;
+    fmt.height = m_height;
+    fmt.bytesperpixel = sizeof(uint16_t);
+    fmt.stride = m_width * sizeof(uint16_t);
+    fmt.sizeimage = fmt.stride * fmt.height;
+
+    // Create NvBuffer - this will create a DMABUF internally
+    NvBuffer* nvBuffer = new NvBuffer(V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_MEMORY_MMAP, 1, &fmt, 0);
+    nvBuffer->planes[0].fd = m_private->m_fd;  // Use V4L2 device fd
+    nvBuffer->planes[0].length = v4l2_buf.length;
+    nvBuffer->planes[0].data = static_cast<uint8_t*>(mapped_addr);
+    nvBuffer->planes[0].bytesused = v4l2_buf.length;
+    nvBuffer->planes[0].mem_offset = v4l2_buf.m.offset;
+
+    m_private->m_nvBuffers.push_back(nvBuffer);
+
+    // Create shared_ptr for v4l2_buffer
+    struct v4l2_buffer* rawBuf = new v4l2_buffer;
+    memcpy(rawBuf, &v4l2_buf, sizeof(v4l2_buf));
+    auto bufPtr = std::shared_ptr<struct v4l2_buffer>(rawBuf,
+      [](struct v4l2_buffer* p) noexcept {
+        if (p) { delete p; }
       }
-      munmap(m_private->m_buffers[i].start, m_private->m_buffers[i].length);
-      close(m_private->m_fd);
+    );
+
+    // Create the V4L2Buffer wrapper
+    m_private->m_buffers.push_back(std::make_shared<TMAEncode::V4L2Buffer>(V4L2_MEMORY_MMAP, bufPtr, nvBuffer));
+
+    // Queue buffer to V4L2
+    if (ioctl(m_private->m_fd, VIDIOC_QBUF, &v4l2_buf) < 0) {
+      if (m_verbosity >= 0) {
+        std::cerr << "Clipper::ReadThreadFunction(): Could not queue buffer " << i << " on " << m_cameraDevice
+          << " (errno: " << errno << ", " << strerror(errno) << ")" << std::endl;
+      }
       return;
     }
   }
@@ -665,10 +761,6 @@ void Clipper::ReadThreadFunction()
     if (m_verbosity >= 0) {
       std::cerr << "Clipper::ReadThreadFunction(): Could not start streaming on " << m_cameraDevice << std::endl;
     }
-    for (auto& buffer : m_private->m_buffers) {
-      munmap(buffer.start, buffer.length);
-    }
-    close(m_private->m_fd);
     return;
   }
 
@@ -699,9 +791,12 @@ void Clipper::ReadThreadFunction()
     }
 
     // Get the next buffer
+    struct v4l2_plane planes[MAX_PLANES] = {};
     struct v4l2_buffer buf = {};
     buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    buf.memory = V4L2_MEMORY_MMAP;
+    buf.memory = V4L2_MEMORY_DMABUF;
+    buf.length = 1; // One plane
+    buf.m.planes = planes;
     {
       std::lock_guard<std::mutex> lock(m_private->m_queueMutex);
       if (ioctl(m_private->m_fd, VIDIOC_DQBUF, &buf) < 0) {
@@ -713,7 +808,7 @@ void Clipper::ReadThreadFunction()
     }
 
     // Push onto the queue for a copy thread to handle.
-    m_private->m_copyQueue.enqueue(buf);
+    m_private->m_copyQueue.enqueue(buf.index);
 
     count++;
 
@@ -730,7 +825,6 @@ void Clipper::ReadThreadFunction()
 
   } // End of while loop
 
-  // Close the camera device.
   // Stop streaming
   if (ioctl(m_private->m_fd, VIDIOC_STREAMOFF, &type) < 0) {
     if (m_verbosity >= 0) {
@@ -744,11 +838,6 @@ void Clipper::ReadThreadFunction()
     it->join();
   }
 
-  // Unmap buffers
-  for (auto& b : m_private->m_buffers) {
-    munmap(b.start, b.length);
-  }
-
   // Release the buffers
   struct v4l2_requestbuffers reqbuf = { 0 };
   reqbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -759,9 +848,6 @@ void Clipper::ReadThreadFunction()
       std::cerr << "Clipper::ReadThreadFunction(): Could not release buffers on " << m_cameraDevice << std::endl;
     }
   }
-
-  // Close the camera device
-  close(m_private->m_fd);
 }
 
 void Clipper::WriteThreadFunction()
@@ -804,25 +890,20 @@ void Clipper::WriteThreadFunction()
 
 bool Clipper::ConvertCompressWrite(WriteClipInfo& info)
 {
-  // Open the file that we will write data to.
-  std::ofstream outputFile(info.clip.fileName.c_str(), std::ios::binary);
-  if (!outputFile) {
+  // Ensure that our encoder has been created.
+  if (!m_private->m_encoder) {
     if (m_verbosity >= 0) {
-      std::cerr << "Clipper: Failed to open file for writing: " << info.clip.fileName << std::endl;
+      std::cerr << "Clipper::ConvertCompressWrite: No encoder available." << std::endl;
     }
     return false;
   }
 
-  // Make the TMAEncoder that we'll use to compress the data.
-  TMAEncode::TMAEncoder::TMAEncoderConstructorParams params(m_width, m_height);
-  std::shared_ptr<TMAEncode::TMAEncoder> encoder;
-  try {
-    encoder = std::make_shared<TMAEncode::TMAEncoder>(params);
-  }
-  catch (const std::runtime_error& e) {
+  // Open the file that we will write data to.
+  m_private->m_directOutputFile.openNewFile(info.clip.fileName);
+  if (!m_private->m_directOutputFile) {
     if (m_verbosity >= 0) {
-      std::cerr << "Clipper: Failed to create TMAEncoder: " << e.what() << std::endl;
-      }
+      std::cerr << "Clipper: Failed to open file for writing: " << info.clip.fileName << std::endl;
+    }
     return false;
   }
 
@@ -866,7 +947,7 @@ bool Clipper::ConvertCompressWrite(WriteClipInfo& info)
     std::shared_ptr<TMAEncode::Buffer> inputBuffer;
     do {
       try {
-        inputBuffer = encoder->getInputBuffer();
+        inputBuffer = m_private->m_encoder->getInputBuffer();
       }
       catch (const std::runtime_error& e) {
         if (m_verbosity >= 0) {
@@ -895,7 +976,7 @@ bool Clipper::ConvertCompressWrite(WriteClipInfo& info)
 
     // Send the buffer to the encoder.
     try {
-      encoder->addFrame(inputBuffer);
+      m_private->m_encoder->addFrame(inputBuffer);
     } catch (const std::runtime_error& e) {
       if (m_verbosity > 0) {
         std::cerr << "Clipper: Failed to add frame for encoding: " << e.what() << std::endl;
@@ -905,7 +986,7 @@ bool Clipper::ConvertCompressWrite(WriteClipInfo& info)
 
     // While we have output buffers, write them to disk.
     while (true) {
-      std::shared_ptr<TMAEncode::Buffer> outputBuffer = encoder->getEncodedFrame();
+      std::shared_ptr<TMAEncode::Buffer> outputBuffer = m_private->m_encoder->getEncodedFrame();
       if (!outputBuffer) {
         // No more output buffers ready
         break;
@@ -925,25 +1006,17 @@ bool Clipper::ConvertCompressWrite(WriteClipInfo& info)
         }
         return false;
       }
-      outputFile.write(reinterpret_cast<char*>(dataPtr), planeInfos[0].size);
+      m_private->m_directOutputFile.write(reinterpret_cast<char*>(dataPtr), planeInfos[0].size);
       outputBuffer->unmapCPU();
     }
   }
 
-  /// @todo write end-of-stream and wait for all buffers.
+  // Wait for and write all buffers.
   if (m_verbosity >= 1) {
-    std::cout << "Clipper::ConvertCompressWrite(): Finished processing buffers, flushing encoder." << std::endl;
+    std::cout << "Clipper::ConvertCompressWrite(): Finished processing buffers." << std::endl;
   }
-  try {
-    encoder->addFrame(nullptr);
-  } catch (const std::runtime_error& e) {
-    if (m_verbosity >= 0) {
-      std::cerr << "Clipper: Failed to flush encoder: " << e.what() << std::endl;
-    }
-    return false;
-  }
-  while (!encoder->encodingCompleted()) {
-    std::shared_ptr<TMAEncode::Buffer> outputBuffer = encoder->getEncodedFrame();
+  while (!m_private->m_encoder->allFramesRetrieved()) {
+    std::shared_ptr<TMAEncode::Buffer> outputBuffer = m_private->m_encoder->getEncodedFrame();
     if (outputBuffer) {
       // Write the encoded data to the output file
       std::vector<TMAEncode::Buffer::PlaneInfo> planeInfos = outputBuffer->mapCPU();
@@ -960,13 +1033,21 @@ bool Clipper::ConvertCompressWrite(WriteClipInfo& info)
         }
         return false;
       }
-      outputFile.write(reinterpret_cast<char*>(dataPtr), planeInfos[0].size);
+      m_private->m_directOutputFile.write(reinterpret_cast<char*>(dataPtr), planeInfos[0].size);
       outputBuffer->unmapCPU();
     }
     // Sleep a bit to avoid eating a lot of CPU
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  outputFile.close();
+  m_private->m_directOutputFile.close();
+
+  // Restart our encoder for the next clip.
+  if (!m_private->m_encoder->restart()) {
+    if (m_verbosity >= 0) {
+      std::cerr << "Clipper: Failed to restart encoder for next clip" << std::endl;
+    }
+    return false;
+  }
 
   if (m_verbosity >= 1) {
     std::cout << "Clipper::ConvertCompressWrite(): Write task finished" << std::endl;

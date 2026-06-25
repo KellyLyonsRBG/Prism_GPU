@@ -12,6 +12,7 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 find_package(Threads REQUIRED)
 
 option(PRISM_GPU_BUILD_TESTS "Build Prism_GPU tests" ON)
+option(PRISM_GPU_BUILD_ENCODER_CONTRACT_TEST "Build TMAVideoEncoder API contract test" OFF)
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dependencies/TMAVideoEncoder/CMakeLists.txt")
   add_subdirectory(dependencies/TMAVideoEncoder)
@@ -85,4 +86,12 @@ if(PRISM_GPU_BUILD_TESTS)
   )
   target_link_libraries(test_clipper_nv12_adapter PRIVATE prism_gpu_core)
   add_test(NAME test_clipper_nv12_adapter COMMAND test_clipper_nv12_adapter)
+
+  if(PRISM_GPU_BUILD_ENCODER_CONTRACT_TEST)
+    add_executable(test_tma_encoder_contract
+      tests/test_tma_encoder_contract.cpp
+    )
+    target_link_libraries(test_tma_encoder_contract PRIVATE TMAEncoder)
+    add_test(NAME test_tma_encoder_contract COMMAND test_tma_encoder_contract)
+  endif()
 endif()

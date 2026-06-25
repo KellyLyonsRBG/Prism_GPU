@@ -1,4 +1,4 @@
-// Copyright (c) 2025 Transformative Optics Corporation. All rights reserved.
+// Copyright (c) 2025-2026 Transformative Optics Corporation. All rights reserved.
 
 /// A set of classes that implement a pool of 16-bit monochrome image buffers.
 /// This pool may be pre-allocated and maintains an "unused" pool
