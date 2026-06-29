@@ -94,10 +94,17 @@ public:
   ///        and filename, and the directory must exist and be writable.  It should end with .h265.
   /// @param callback Optional callback function to be called when the clip is completed or stopped.
   /// @param userData Optional user data to be passed to the callback function.
+  /// @param continuous If true, the clip-generation thread will write the clip to disk
+  ///        directly rather than buffering it in memory first.  This is required for long
+  ///        clips that will not fit in memory.  If false, the clip will be buffered in memory
+  ///        first and then written to disk when completed.  This is required when the compress+save
+  ///        rate cannot keep up with the frame rate.  NOTE: If there is a continuous clip, then
+  ///        no other clips can be operating at the same time because the clip will be using the
+  ///        hardware compressor.
   /// @return The ID of the clip that was triggered.  This can be used to identify the clip later.
   //         Zero or a negative return value indicates failure.
   int32_t TriggerClip(float deltaSeconds, float clipDurationSeconds, std::string outFileName,
-    ClipCallbackFunction callback = nullptr, void *userData = nullptr);
+    ClipCallbackFunction callback = nullptr, void *userData = nullptr, bool continuous = false);
 
   /// @brief Stop a clip that is currently being generated.
   /// @details This function is not normally used, since clips will complete automatically after their
@@ -257,6 +264,7 @@ protected:
     float duration;                 ///< The intended and then actual duration of the clip
     ClipCallbackFunction callback;  ///< Callback function to call when completed or cancelled, nullptr if none
     void* userData;                 ///< Data to pass to callback function, if it is called
+    bool continuous;                ///< Whether the clip is continuous (true) or stored (false)
   };
 
   /// @brief Information about the clips that have active threads running.
@@ -280,9 +288,10 @@ protected:
   /// @brief Structure that holds information to be sent to the writing thread
   struct WriteClipInfo {
     ClipInfo clip;                          ///< Information about the clip being written
-    std::list< std::shared_ptr<uint16_t> > buffers;  ///< List of image buffers to write
+    acl::TSQueue< std::shared_ptr<uint16_t> > buffers;  ///< Queue of image buffers to write
+    std::atomic_bool done;                  ///< Flag to indicate if the buffer-filling is done
   };
-  acl::TSQueue<WriteClipInfo> m_writeQueue; ///< Thread-safe queue for write entries
+  acl::TSQueue< std::shared_ptr<WriteClipInfo> > m_writeQueue; ///< Thread-safe queue for write entries
   /// Threads to write frames, compressing on the way
   std::thread m_writeThread;
   std::atomic<bool> m_writeThreadQuit;  ///< Set to true to make WriteThreadFunction quit.

@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <string>
+#include <type_traits>
 #include <vector>
 
 static void require(bool value, const char* message)
@@ -17,6 +19,16 @@ static void require(bool value, const char* message)
 
 int main()
 {
+  using TriggerClipWithContinuous = int32_t (Clipper::*)(
+    float,
+    float,
+    std::string,
+    ClipCallbackFunction,
+    void*,
+    bool);
+  static_assert(std::is_same_v<decltype(static_cast<TriggerClipWithContinuous>(&Clipper::TriggerClip)),
+                               TriggerClipWithContinuous>);
+
   constexpr int width = 8;
   constexpr int height = 4;
   auto storage = std::make_shared<std::vector<std::uint8_t>>(width * height * 3 / 2);

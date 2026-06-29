@@ -105,6 +105,7 @@ public:
 
   /// @brief TMA encoder to use for all encoding to avoid leaking memory
   std::shared_ptr<TMAEncode::TMAEncoder> m_encoder;
+  std::mutex m_encoderMutex; ///< Mutex to protect access to the encoder, since it is not thread-safe.
 };
 
 void Clipper::Clipper_Private::CopyThreadFunction()
@@ -630,7 +631,6 @@ void Clipper::ReadThreadFunction()
   // Open the camera device(we leave configuration of the device up to the caller).
   unsigned int BUFFER_COUNT = 32; ///< Number of buffers to request from the camera (32 is max))
 
-  /// @todo Pass the name into the constructor or set it as a parameter.
   m_private->m_fd = open(m_cameraDevice.c_str(), O_RDWR | O_NONBLOCK, 0);
   if (m_private->m_fd < 0) {
     if (m_verbosity >= 0) {
@@ -855,31 +855,36 @@ void Clipper::WriteThreadFunction()
   if (m_verbosity >= 1) {
     std::cout << "Clipper::WriteThreadFunction(): Starting write thread for Clipper." << std::endl;
   }
-  // This function will write the clips to disk, using the ClipInfo information.
+  // This function will write stored-in-memory clips to disk, using the ClipInfo information.
   // It quits when it is told to and there are no entries left to write.
   while (!m_writeThreadQuit || m_writeQueue.size() > 0) {
     // Wait for a new entry in the write queue.  Timeout so that we can check for the quit flag.
-    WriteClipInfo info;
-    if (m_writeQueue.dequeue(info, 1)) {
+    std::shared_ptr<WriteClipInfo> info;
+    if (m_writeQueue.peek(info, 1)) {
       auto startTime = std::chrono::steady_clock::now();
 
       // Convert the clip to compressed format and write it to disk.
-      if (ConvertCompressWrite(info)) {
-        // Call the callback function if provided.
-        if (info.clip.callback) {
-          info.clip.callback(info.clip.clipId, info.clip.fileName, info.clip.duration, info.clip.userData);
-        }
-      } else {
+      if (!ConvertCompressWrite(*info)) {
         if (m_verbosity >= 0) {
-          std::cerr << "Clipper::WriteThreadFunction(): Failed to write clip with ID " << info.clip.clipId << std::endl;
+          std::cerr << "Clipper::WriteThreadFunction(): Failed to write clip with ID " << info->clip.clipId << std::endl;
         }
       }
 
       auto endTime = std::chrono::steady_clock::now();
       auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime).count();
       if (m_verbosity >= 1) {
-        std::cout << "Clipper::WriteThreadFunction(): Finished writing clip ID " << info.clip.clipId
+        std::cout << "Clipper::WriteThreadFunction(): Finished writing clip ID " << info->clip.clipId
           << " in " << duration/1000.0 << " s" << std::endl;
+      }
+
+      // Dequeue the entry from the write queue now that we're done with it.  We do this here
+      // and peek above so that the queue won't become empty until we're completely done with the
+      // entry.
+      m_writeQueue.dequeue(info);
+
+      // Call the callback function if provided, whether the write was successful or not.
+      if (info->clip.callback) {
+        info->clip.callback(info->clip.clipId, info->clip.fileName, info->clip.duration, info->clip.userData);
       }
     }
   } // End of while loop
@@ -890,6 +895,10 @@ void Clipper::WriteThreadFunction()
 
 bool Clipper::ConvertCompressWrite(WriteClipInfo& info)
 {
+  // Grab and hold the encoder mutex to ensure that we don't have multiple threads trying to
+  // use the encoder at the same time.
+  std::lock_guard<std::mutex> lock(m_private->m_encoderMutex);
+
   // Ensure that our encoder has been created.
   if (!m_private->m_encoder) {
     if (m_verbosity >= 0) {
@@ -929,7 +938,12 @@ bool Clipper::ConvertCompressWrite(WriteClipInfo& info)
   converter.SetUseCUDA(true, stream);   // Set the CUDA stream for the converter.
   auto lastWriteTime = std::chrono::steady_clock::now();
   size_t count = 0;
-  for (auto it : info.buffers) {
+
+  // We continue dequeueing buffers from the write queue until the queue is empty and the done flag
+  // is set to true. For continuous writing, the done flag remains false until the end of the clip
+  // is reached. For in-memory writing, the done flag is set to true after the last buffer is enqueued.
+  while (!info.done || info.buffers.size() > 0) {
+
     // Once per second, print the frame rate we're processing if verbosity is 1 or higher.
     if (m_verbosity >= 1) {
       auto now = std::chrono::steady_clock::now();
@@ -940,6 +954,15 @@ bool Clipper::ConvertCompressWrite(WriteClipInfo& info)
         count = 0;
       }
     }
+
+    // Grab the next buffer from the list, if there is one.  Timeout ten times per second so we
+    // continually report timing.
+    std::shared_ptr<uint16_t> buffer;
+    if (!info.buffers.dequeue(buffer, 100)) {
+      continue;
+    }
+
+    // We have a new buffer.
     count++;
 
     // Get an input buffer to put data into for the encoder.
@@ -970,7 +993,7 @@ bool Clipper::ConvertCompressWrite(WriteClipInfo& info)
     OutputPlane planeUV = { planeInfos[1].ptr, static_cast<uint16_t>(planeInfos[1].stride) };
     outputPlanes.push_back(planeY);
     outputPlanes.push_back(planeUV);
-    converter.Convert(it.get(), outputPlanes);
+    converter.Convert(buffer.get(), outputPlanes);
 
     inputBuffer->unmapCUDA();
 
@@ -1011,7 +1034,7 @@ bool Clipper::ConvertCompressWrite(WriteClipInfo& info)
     }
   }
 
-  // Wait for and write all buffers.
+  // Wait for and write all encoded buffers.
   if (m_verbosity >= 1) {
     std::cout << "Clipper::ConvertCompressWrite(): Finished processing buffers." << std::endl;
   }
@@ -1057,13 +1080,39 @@ bool Clipper::ConvertCompressWrite(WriteClipInfo& info)
 }
 
 int32_t Clipper::TriggerClip(float deltaSeconds, float clipDurationSeconds, std::string outFileName,
-                             ClipCallbackFunction callback, void* userData)
+                             ClipCallbackFunction callback, void* userData,
+                             bool continuous)
 {
   if (deltaSeconds < 0 || deltaSeconds > m_pastBufferSeconds) {
     if (m_verbosity >= 0) {
       std::cerr << "Clipper::TriggerClip() called with out of range deltaSeconds" << std::endl;
     }
     return -1;
+  }
+
+  // If this is a continuous clip, we need to ensure that there is not already a clip of any kind
+  // active.  If this is not a continuous clip, we need to ensure that there is not already a
+  // continuous clip active.
+  {
+    std::lock_guard<std::mutex> lock(m_activeClipMutex);
+    if (continuous) {
+      // We can't have any clips either queueing frames or writing frames.
+      if (!m_activeClips.empty() || m_writeQueue.size() > 0) {
+        if (m_verbosity >= 0) {
+          std::cerr << "Clipper::TriggerClip(): Cannot start a continuous clip while another clip is active." << std::endl;
+        }
+        return -2;
+      }
+    } else {
+      for (auto& it : m_activeClips) {
+        if (it->clip.continuous) {
+          if (m_verbosity >= 0) {
+            std::cerr << "Clipper::TriggerClip(): Cannot start a non-continuous clip while a continuous clip is active." << std::endl;
+          }
+          return -2;
+        }
+      }
+    }
   }
 
   m_lastClipId++; // Increment clip ID for the next clip
@@ -1076,13 +1125,19 @@ int32_t Clipper::TriggerClip(float deltaSeconds, float clipDurationSeconds, std:
   entry->clip.duration = clipDurationSeconds;
   entry->clip.callback = callback;
   entry->clip.userData = userData;
+  entry->clip.continuous = continuous;
   entry->done = false; // Initialize the isDone flag to false
+
+  // Start the clip thread.
   entry->thread = std::make_shared<std::thread>(std::thread(&Clipper::ClipThreadFunction, this, std::ref(*entry)));
+
+  // Add the new clip entry to the list of active clips.
   std::lock_guard<std::mutex> lock(m_activeClipMutex);
   m_activeClips.emplace_back(entry);
   if (m_verbosity >= 1) {
     std::cout << "Clipper::TriggerClip(): Triggered clip with ID " << m_lastClipId << ", duration: " << clipDurationSeconds
-              << " seconds, output file: " << outFileName << std::endl;
+              << "(s), continuous: " << (continuous ? "true" : "false")
+              << ", file: " << outFileName << std::endl;
   }
 
   return m_lastClipId;
@@ -1098,7 +1153,7 @@ bool Clipper::StopClip(int32_t clipId)
       /// @todo We should make the duration atomic to ensure updates, but then it can't be used with = operator
       it->clip.duration = 0.0f; // Set the duration to zero to stop the clip
       if (m_verbosity >= 1) {
-        std::cout << "Clipper::TriggerClip(): Stopping clip with ID " << clipId << std::endl;
+        std::cout << "Clipper::StopClip(): Stopping clip with ID " << clipId << std::endl;
       }
       return true; // Successfully asked the clip to stop
     }
@@ -1113,13 +1168,10 @@ void Clipper::ClipThreadFunction(ActiveClipInfo& clipInfo)
   if (m_verbosity >= 1) {
     std::cout << "Clipper::ClipThreadFunction(): Starting thread for clip " << clipInfo.clip.clipId << std::endl;
   }
-  // Fill in a structure needed to pass to the write thread via its queue.
-  WriteClipInfo wci;
-  wci.clip = clipInfo.clip;
 
   // Compute the start time and end time of the clip.
   auto start = std::chrono::steady_clock::now() -
-    std::chrono::microseconds(int(clipInfo.clip.deltaSeconds * 1e6));
+    std::chrono::microseconds(static_cast<int64_t>(clipInfo.clip.deltaSeconds * 1e6));
 
   // Find an iterator to the first frame in the image queue that we should write because it is at or before our
   // start time.  If we don't find one, use the last entry in the list.
@@ -1139,20 +1191,30 @@ void Clipper::ClipThreadFunction(ActiveClipInfo& clipInfo)
     while (next != m_imageQueue.end() && current->timestamp < start) { current = next; next++; }
   }
 
+  // Fill in a structure needed to pass to the write thread via its queue.
+  std::shared_ptr<WriteClipInfo> wci = std::make_shared<WriteClipInfo>();
+  wci->clip = clipInfo.clip;
+
+  // If we're in continuous mode, mark the done flag as false and push an entry onto the write queue.
+  if (clipInfo.clip.continuous) {
+    wci->done = false;
+    m_writeQueue.enqueue(wci, true);
+  }
+
   // Fill in frames from the image queue until we've reached our desired duration or the read thread has
   // been told to quit (so we won't be getting any more frames).  If we get to the end of the available
   // images, sleep a bit and try again.
   std::chrono::steady_clock::time_point end;
   do {
     // Recompute end here because the duration may be modified by a stop() call
-    end = start + std::chrono::microseconds(int(clipInfo.clip.duration * 1e6));
+    end = start + std::chrono::microseconds(static_cast<int64_t>(clipInfo.clip.duration * 1e6));
 
     // Grab buffers until we reach the end of the current list or the desired time.
     {
       std::lock_guard<std::mutex> lock(m_imageQueueMutex);
       auto next = current; next++;
       while (current->timestamp <= end && next != m_imageQueue.end()) {
-        wci.buffers.push_back(current->buffer);
+        wci->buffers.enqueue(current->buffer, true);
         current = next; next++;
       }
     }
@@ -1160,18 +1222,18 @@ void Clipper::ClipThreadFunction(ActiveClipInfo& clipInfo)
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   } while (!m_readThreadQuit && current->timestamp < end);
 
-  // If we have no entries in our queue, then we are done.
-  if (wci.buffers.size() == 0) {
-    clipInfo.done = true;
-    return;
-  }
-
   // Adjust the duration to match the actual duration.  Compute this as the time in fracional seconds between the
   // time of the current entry and the start time.
-  wci.clip.duration = std::chrono::duration_cast<std::chrono::duration<double>>(current->timestamp - start).count();
+  wci->clip.duration = std::chrono::duration_cast<std::chrono::duration<double>>(current->timestamp - start).count();
 
-  // Launch the write request by adding it to the tail of the queue.
-  m_writeQueue.enqueue(wci, true);
+  // Whether in continuous mode or not, we are done with this clip, so mark the done flag as true.
+  wci->done = true;
+
+  // Launch the write request by adding it to the tail of the queue, if we're not in continuous mode.
+  if (!clipInfo.clip.continuous) {
+    // For a memory-buffered clip, enqueue the whole list; we are done with the writes to the queue.
+    m_writeQueue.enqueue(wci, true);
+  }
 
   // Mark ourselves as done so the reaper will know to join us.
   clipInfo.done = true;
@@ -1187,7 +1249,7 @@ void Clipper::ActiveClipReaperFunction()
   while (!m_activeClipReaperQuit || (m_activeClips.size() != 0)) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
-    // See if any of the active threads have finished and remove them from the list after calling their callback.
+    // See if any of the active threads have finished and remove them from the list.
     // Lock the mutex while doing this.
     std::lock_guard<std::mutex> lock(m_activeClipMutex);
     for (auto it = m_activeClips.begin(); it != m_activeClips.end();) {
@@ -1269,7 +1331,7 @@ Clipper::ImageFrame Clipper::GetMostRecentImage(ImageFormat format, bool useGPUB
       case ImageFormat::YUV_NV12:
       {
         converter = std::make_shared<BA10_Converter_NV12>(m_width, m_height, m_width * sizeof(uint16_t),
-          BA10_Converter_NV12::BT601FullScale, m_colorCorrectionMatrix, m_whiteBalanceGains, m_rotate180);
+          m_YUVMatrix, m_colorCorrectionMatrix, m_whiteBalanceGains, m_rotate180);
       }
       default:
         // Bad parameter, return an empty frame.
